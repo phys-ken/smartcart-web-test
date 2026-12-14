@@ -303,19 +303,24 @@ async function startStream(hz, ack, chans) {
   const periodUs = Math.round(1e6 / hz), periodMs = Math.round(1000 / hz);
   stream = { active:true, hz, ack, periodS: periodMs / 1000, ch:{}, stray:0, notes:[] };
   for (const ci of chans) stream.ch[ci] = { n:0, buf:[], lastSeq:null, gaps:0, packets:0, payload:0, sinceAck:0, acks:0, ackErr:0, charSeen:[], tFirst:0, tLast:0 };
+  // 2026-12-14 Win11 の結果：周期設定・開始・停止は効くが返事が来ない。返事は短く（300 ms）待つだけにする
+  rawShown = Math.min(rawShown, 30);   // 命令のあとの数パケットを記録に残す
   for (const ci of chans) {
     try {
-      const r = await command(CH[ci].svc, [0x01, ...le32(periodUs), 0, 0], 0x01);
+      const r = await command(CH[ci].svc, [0x01, ...le32(periodUs), 0, 0], 0x01, 300);
       stream.notes.push(`周期設定(${CH[ci].name}) 返事 ${hex(r)}`);
     } catch (e) { stream.notes.push(`周期設定(${CH[ci].name}) ${e.message}`); }
   }
   const payload = all => { const p = [0x06]; for (let c = 0; c < 4; c++) { const ms = (all || chans.includes(c)) ? periodMs : 0; p.push(ms & 255, (ms >> 8) & 255); } return p; };
+  const got = () => chans.some(ci => stream.ch[ci].packets > 0);
   let r = null;
-  try { r = await command(0, payload(false), 0x06); stream.notes.push(`開始(使うチャンネルだけ) 返事 ${hex(r)}`); }
+  try { r = await command(0, payload(false), 0x06, 300); stream.notes.push(`開始(使うチャンネルだけ) 返事 ${hex(r)}`); }
   catch (e) { stream.notes.push(`開始(使うチャンネルだけ) ${e.message}`); }
-  if (!r || r[1] !== 0) {
+  for (let i = 0; i < 10 && !got(); i++) await sleep(50);
+  // 全チャンネルで開き直すのは、データが 1 つも来ないときだけ（加速度・ジャイロの分まで送ると帯域を食う）
+  if (!got() && (!r || r[1] !== 0)) {
     for (let c = 0; c < 4; c++) if (!stream.ch[c]) stream.ch[c] = { n:0, buf:[], lastSeq:null, gaps:0, packets:0, payload:0, sinceAck:0, acks:0, ackErr:0, charSeen:[], tFirst:0, tLast:0 };
-    try { r = await command(0, payload(true), 0x06); stream.notes.push(`開始(全チャンネル) 返事 ${hex(r)}`); }
+    try { r = await command(0, payload(true), 0x06, 300); stream.notes.push(`開始(全チャンネル) 返事 ${hex(r)}`); }
     catch (e) { stream.notes.push(`開始(全チャンネル) ${e.message}`); }
   }
   stream.t0 = performance.now();
@@ -323,7 +328,7 @@ async function startStream(hz, ack, chans) {
 async function stopStream() {
   if (!stream || !stream.active) return;
   stream.active = false;
-  try { const r = await command(0, [0x07], 0x07); stream.notes.push(`停止 返事 ${hex(r)}`); }
+  try { const r = await command(0, [0x07], 0x07, 300); stream.notes.push(`停止 返事 ${hex(r)}`); }
   catch (e) { stream.notes.push(`停止 ${e.message}`); }
   stream.t1 = performance.now();
 }
@@ -401,9 +406,12 @@ $('btnAuto').onclick = async () => {
       const el = (stream.t1 - stream.t0) / 1000;
       const sF = stream.ch[FORCE], sX = stream.ch[POS];
       const exp = hz * el;
-      const ok = sF.n >= 0.85 * exp && sX.n >= 0.85 * exp;
+      // 2026-12-14: 命令の返事待ちで el がずれるので、届いた最初と最後のサンプルの時刻から実際の速さを出して判定する
+      const rate = s => s.n > 1 && s.tLast > s.tFirst ? (s.n - 1) / ((s.tLast - s.tFirst) / 1000) : 0;
+      const rF = rate(sF), rX = rate(sX);
+      const ok = rF >= 0.9 * hz && rX >= 0.9 * hz;
       anyOk = anyOk || ok;
-      put(`  ${String(hz).padStart(3)} Hz: ${ok ? '◯' : '×'}  力 ${sF.n} 個・位置 ${sX.n} 個（期待 ${exp.toFixed(0)}）　抜け(番号とび) 力 ${sF.gaps}・位置 ${sX.gaps}　1 パケット平均 ${(sF.payload / Math.max(1, sF.packets)).toFixed(1)} バイト　確認信号 ${sF.acks + sX.acks}${sF.noAckChar ? '（特性5なし）' : ''}　届いた特性 ${[...new Set([...sF.charSeen, ...sX.charSeen])].join('/') || 'なし'}　他チャンネル ${stream.stray}`);
+      put(`  ${String(hz).padStart(3)} Hz: ${ok ? '◯' : '×'}  実際 力 ${rF.toFixed(0)} Hz・位置 ${rX.toFixed(0)} Hz（${((sF.tLast - sF.tFirst) / 1000).toFixed(1)} s）　力 ${sF.n} 個・位置 ${sX.n} 個（参考 ${exp.toFixed(0)}）　抜け(番号とび) 力 ${sF.gaps}・位置 ${sX.gaps}　1 パケット平均 ${(sF.payload / Math.max(1, sF.packets)).toFixed(1)} バイト　確認信号 ${sF.acks + sX.acks}${sF.noAckChar ? '（特性5なし）' : ''}　届いた特性 ${[...new Set([...sF.charSeen, ...sX.charSeen])].join('/') || 'なし'}　他チャンネル ${stream.stray}`);
       put(`        ${stream.notes.join(' / ')}`);
       if (sF.n === 0 && sX.n === 0 && hz === 20) { put('        → 20 Hz でもデータが来ないので、この確認信号の形では以降を省略'); break; }
     }
